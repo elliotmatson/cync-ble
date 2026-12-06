@@ -227,3 +227,95 @@ def test_summarize_truncates_long_lists_but_keeps_an_exact_count(make_device):
 
 def test_empty_inputs_do_not_crash():
     assert ds.has_changes(ds.diff_devices([], [])) is False
+
+
+# --------------------------------------------------------------------------
+# Moving a bulb between meshes (Cync homes)
+# --------------------------------------------------------------------------
+
+OLD_MESH = "54:C9:DF:A0:70:79"
+NEW_MESH = "7D:3E:62:24:38:DD"
+
+
+def _moved(make_device):
+    """The same bulb (same MAC) before and after being moved to another home:
+    new mesh, new address on that mesh, new key, new display name."""
+    stored = make_device(mesh_name=OLD_MESH, device_id=3, access_key="old-key",
+                         mesh_display_name="Auxiliary HomeKit", name="Table Lamp 1")
+    cloud = make_device(mesh_name=NEW_MESH, device_id=71, access_key="new-key",
+                        mesh_display_name="Temporary Bluetooth", name="Sofa Table Lamp")
+    return stored, cloud
+
+
+def test_a_move_is_one_changed_device_not_an_add_and_a_remove(make_device):
+    stored, cloud = _moved(make_device)
+    diff = ds.diff_devices([stored], [cloud])
+    assert (len(diff["added"]), len(diff["removed"]), len(diff["changed"])) == (0, 0, 1)
+
+
+def test_a_move_reports_the_new_mesh_and_address(make_device):
+    stored, cloud = _moved(make_device)
+    changes = ds.diff_devices([stored], [cloud])["changed"][0]["changes"]
+    assert changes["mesh_name"] == (OLD_MESH, NEW_MESH)
+    assert changes["device_id"] == (3, 71)
+
+
+def test_a_move_is_followed_when_applied(make_device):
+    stored, cloud = _moved(make_device)
+    merged = ds.apply_diff([stored], [cloud])[0]
+    assert merged["mesh_name"] == NEW_MESH
+    assert merged["device_id"] == 71
+    assert merged["access_key"] == "new-key"
+    assert merged["name"] == "Sofa Table Lamp"
+    # Identity is unchanged, so entity unique_ids (built from the MAC) survive.
+    assert merged["mac"] == stored["mac"]
+
+
+def test_a_move_does_not_disturb_other_devices(make_device):
+    stored, cloud = _moved(make_device)
+    other = make_device(name="Other", device_id=9, mac="AA:BB:CC:DD:EE:02")
+    merged = ds.apply_diff([stored, other], [cloud, other])
+    assert merged[1] == other
+    assert [d["mac"] for d in merged] == [stored["mac"], other["mac"]]
+
+
+def test_moved_entries_keep_unknown_fields_and_are_not_mutated(make_device):
+    stored, cloud = _moved(make_device)
+    stored["legacy_field"] = "keep me"
+    snapshot = dict(stored)
+    merged = ds.apply_diff([stored], [cloud])[0]
+    assert merged["legacy_field"] == "keep me"
+    assert stored == snapshot
+
+
+def test_same_mesh_in_a_different_spelling_is_not_a_move(make_device):
+    """Colons vs bare hex is the same mesh, so device_id must stay put."""
+    stored = make_device(mesh_name="54:C9:DF:A0:70:79", device_id=5)
+    cloud = make_device(mesh_name="54C9DFA07079", device_id=42)
+    diff = ds.diff_devices([stored], [cloud])
+    assert diff["changed"] == []
+    assert ds.apply_diff([stored], [cloud])[0]["device_id"] == 5
+
+
+def test_a_partial_response_is_not_treated_as_a_move(make_device):
+    """A fetched entry with a new mesh but no device_id would leave the stored
+    entry half-updated, so it must be left alone."""
+    stored = make_device(mesh_name=OLD_MESH, device_id=3)
+    cloud = make_device(mesh_name=NEW_MESH)
+    del cloud["device_id"]
+    assert not ds.has_moved(stored, cloud)
+    merged = ds.apply_diff([stored], [cloud])[0]
+    assert (merged["mesh_name"], merged["device_id"]) == (OLD_MESH, 3)
+
+
+def test_a_missing_mesh_on_either_side_is_not_a_move(make_device):
+    stored = make_device(mesh_name="", device_id=3)
+    cloud = make_device(mesh_name=NEW_MESH, device_id=71)
+    assert not ds.has_moved(stored, cloud)
+    assert not ds.has_moved(cloud, make_device(mesh_name="", device_id=71))
+
+
+def test_move_makes_the_resync_offer_an_update(make_device):
+    """Reconfigure said 'up to date' after a move; it must now offer the change."""
+    stored, cloud = _moved(make_device)
+    assert ds.has_changes(ds.diff_devices([stored], [cloud]))

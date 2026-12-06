@@ -33,6 +33,22 @@ REFRESHABLE_FIELDS: tuple[str, ...] = (
     "is_fan",
 )
 
+# Fields that say *where* a device lives on the mesh network. They are never
+# refreshed on their own (see REFRESHABLE_FIELDS above), but when the cloud
+# reports the same physical device (same MAC) on a *different mesh*, the
+# device has been moved to another Cync home. In that case the stored
+# mesh_name and device_id are stale — the coordinator groups bulbs by the
+# stored mesh_name and addresses every command to the stored device_id — so
+# they must follow the device. Leaving them behind keeps the bulb filed under
+# its old mesh (with that mesh's credentials, which it no longer accepts) and
+# addressed with an id that belongs to nothing, or to a different bulb, on its
+# new mesh. A renumber *within* the same mesh is deliberately still not
+# followed; only a change of mesh is.
+MOVE_FIELDS: tuple[str, ...] = (
+    "mesh_name",
+    "device_id",
+)
+
 # How many device names to name explicitly in a summary line before
 # collapsing the rest into a count.
 SUMMARY_LIMIT = 5
@@ -80,6 +96,33 @@ def device_key(device: dict[str, Any]) -> str:
     # brand new on every sync would be worse.
     mesh = normalize_mac(device.get("mesh_name")) or str(device.get("mesh_name", ""))
     return f"mesh:{mesh}/{device.get('device_id')}"
+
+
+def _mesh_id(device: dict[str, Any]) -> str:
+    """Normalised mesh identifier for a device, or "" if it has none.
+
+    The cloud emits the mesh MAC with colons while older stored entries may
+    carry it bare, so compare in normalised form.
+    """
+    raw = device.get("mesh_name")
+    if not raw:
+        return ""
+    return normalize_mac(raw) or str(raw)
+
+
+def has_moved(stored: dict[str, Any], fetched: dict[str, Any]) -> bool:
+    """Whether the same physical device now sits on a different mesh.
+
+    Only meaningful for two entries already matched by device_key (i.e. the
+    same MAC). A move needs both a mesh and a device_id in the fetched entry:
+    adopting a new mesh without the matching address would leave the entry
+    half-updated, so a partial response is not treated as a move.
+    """
+    old_mesh = _mesh_id(stored)
+    new_mesh = _mesh_id(fetched)
+    if not old_mesh or not new_mesh or old_mesh == new_mesh:
+        return False
+    return fetched.get("device_id") is not None
 
 
 def _index(devices: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -132,6 +175,12 @@ def diff_devices(
             new = fetched_device[field]
             if old != new:
                 changes[field] = (old, new)
+        if has_moved(stored_device, fetched_device):
+            for field in MOVE_FIELDS:
+                old = stored_device.get(field)
+                new = fetched_device[field]
+                if old != new:
+                    changes[field] = (old, new)
         if changes:
             changed.append({
                 "key": key,
@@ -177,7 +226,10 @@ def apply_diff(
         by an older version of the integration doesn't lose data that the
         current parser happens not to emit.
 
-      * device_id is NEVER overwritten, even though the cloud reports one.
+      * device_id is NEVER overwritten while a device stays on the same mesh,
+        even though the cloud reports one. (When the cloud reports the same
+        MAC on a different mesh, the device has moved and mesh_name and
+        device_id follow it — see MOVE_FIELDS.)
         It is the mesh short address every command is addressed to. If the
         Cync app renumbered a bulb, silently adopting the new id here would
         repoint that entity's commands at whichever *other* bulb now holds
@@ -213,6 +265,10 @@ def apply_diff(
         merged = dict(device)
         for field in REFRESHABLE_FIELDS:
             if field in fetched_device:
+                merged[field] = fetched_device[field]
+        if has_moved(device, fetched_device):
+            # Same hardware, different mesh: follow it (see MOVE_FIELDS).
+            for field in MOVE_FIELDS:
                 merged[field] = fetched_device[field]
         result.append(merged)
 
